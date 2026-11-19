@@ -49,9 +49,21 @@ def _mha(block_m):
     }
 
 
+def _mha_prefill():
+    """Prefill tiles.  gfx1150 sweep (Qwen3.6 full-attn: 16 q / 2 kv heads,
+    d=256, 1024-token causal, paged KV): 64x16 / 8 warps / 1 stage runs at
+    3.1 TFLOPs vs 1.0 for 64x32 / 4 warps."""
+    return {
+        "BLOCK_M": lambda args: 64,
+        "BLOCK_N": lambda args: 16 if _head_dim(args) >= 256 else 64,
+        "num_warps": lambda args: 8 if _head_dim(args) >= 256 else 4,
+        "num_stages": lambda args: 1 if _head_dim(args) >= 256 else 2,
+    }
+
+
 HEURISTICS_CONFIGS = {
-    "mha_block_128": _mha(64),  # a 128x256 bf16 Q tile alone is 64 KB
-    "mha_block_64": _mha(64),
+    "mha_block_128": _mha_prefill(),  # a 128x256 bf16 Q tile alone is 64 KB
+    "mha_block_64": _mha_prefill(),
     "mha_block_32": _mha(32),
     "mha_block_16": _mha(16),
 }
