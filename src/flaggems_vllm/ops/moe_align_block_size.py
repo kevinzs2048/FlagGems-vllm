@@ -41,6 +41,13 @@ else:
 logger = logging.getLogger(__name__)
 
 TLE_CLUSTER_SIZE = 8
+
+# A TLE kernel that fails to compile/launch on this backend (e.g. AMD, whose
+# compiler cannot legalize the cooperative/cluster TLE ops) fails the same way
+# on every call.  Remember the failure so later calls skip straight to the
+# portable kernel instead of re-running autotune + compile each time
+# (~11 ms per call on gfx1150, i.e. ~0.5 s per decoded token for a 40-layer MoE).
+_TLE_DISABLED = {"cluster": False, "atomic": False}
 TLE_BIG_TOKEN_THRESHOLD_TOKENS = 4096
 _TRITON_ALLOCATOR_INSTALLED = False
 TLE_ATOMIC_WARPS_CONFIGS = [
@@ -653,12 +660,14 @@ def moe_align_block_size_triton(
                             "TLE atomic fused launch failed, fallback to triton: %s",
                             ex,
                         )
+                        _TLE_DISABLED["atomic"] = True
                         return False
                     num_blocks = max(1, num_blocks // 2)
                     experts_per_prog = ceil_div(num_experts, num_blocks)
 
         if (
-            num_tokens < TLE_BIG_TOKEN_THRESHOLD_TOKENS
+            not _TLE_DISABLED["cluster"]
+            and num_tokens < TLE_BIG_TOKEN_THRESHOLD_TOKENS
             and _supports_tle_cluster_remote()
         ):
             try:
@@ -683,8 +692,9 @@ def moe_align_block_size_triton(
                     "TLE cluster fused launch failed, fallback to atomic/triton: %s",
                     ex,
                 )
+                _TLE_DISABLED["cluster"] = True
 
-        if _run_tle_atomic_fused():
+        if not _TLE_DISABLED["atomic"] and _run_tle_atomic_fused():
             return
 
     _moe_align_block_size_triton_4stage(
