@@ -599,6 +599,56 @@ def _moe_align_block_size_triton_4stage(
     )
 
 
+@triton.jit
+def moe_align_block_size_small_kernel(
+    topk_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_pad_ptr,
+    numel,
+    num_experts,
+    block_size,
+    BLOCK_T: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_FILL: tl.constexpr,
+):
+    """Single-program align for decode-sized inputs (numel <= BLOCK_T).
+
+    The multi-stage path costs four launches (~30 us on gfx1150) for what is
+    a handful of (token, expert) pairs; here counts, padded prefix sums,
+    in-expert ranks and the scatter are all done in registers.
+    """
+    t = tl.arange(0, BLOCK_T)
+    tmask = t < numel
+    e = tl.load(topk_ids_ptr + t, mask=tmask, other=-1).to(tl.int32)
+    ex = tl.arange(0, BLOCK_E)
+    onehot = (e[None, :] == ex[:, None]) & tmask[None, :]  # [BE, BT]
+    cnt = tl.sum(onehot.to(tl.int32), axis=1)  # [BE]
+    padded = ((cnt + block_size - 1) // block_size) * block_size
+    csum = tl.cumsum(padded, axis=0)
+    start = csum - padded
+    total = tl.sum(padded, axis=0)
+    tl.store(num_tokens_post_pad_ptr, total)
+    # padding fill for [0, total)
+    for off in range(0, total, BLOCK_FILL):
+        f = off + tl.arange(0, BLOCK_FILL)
+        tl.store(sorted_token_ids_ptr + f, numel + tl.zeros_like(f), mask=f < total)
+    tl.debug_barrier()
+    # rank of each token among earlier tokens routed to the same expert
+    same = (e[:, None] == e[None, :]) & (t[None, :] < t[:, None]) & tmask[None, :]
+    rank = tl.sum(same.to(tl.int32), axis=1)
+    start_e = tl.sum(tl.where(onehot, start[:, None], 0), axis=0)  # [BT]
+    tl.store(sorted_token_ids_ptr + start_e + rank, t, mask=tmask & (e >= 0))
+    # expert id of every block: number of experts whose padded range ends
+    # at or before the block start
+    num_blocks = total // block_size
+    for b0 in range(0, num_blocks, BLOCK_T):
+        b = b0 + tl.arange(0, BLOCK_T)
+        idx = b * block_size
+        eid = tl.sum((csum[None, :] <= idx[:, None]).to(tl.int32), axis=1)
+        tl.store(expert_ids_ptr + b, eid, mask=b < num_blocks)
+
+
 def moe_align_block_size_triton(
     topk_ids: torch.Tensor,
     num_experts: int,
@@ -609,6 +659,21 @@ def moe_align_block_size_triton(
 ) -> None:
     logger.debug("GEMS MOE ALIGN BLOCK SIZE")
     numel = topk_ids.numel()
+    if numel <= 64 and num_experts <= 1024 and topk_ids.is_cuda:
+        moe_align_block_size_small_kernel[(1,)](
+            topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            numel,
+            num_experts,
+            block_size,
+            BLOCK_T=64,
+            BLOCK_E=triton.next_power_of_2(num_experts),
+            BLOCK_FILL=256,
+            num_warps=4,
+        )
+        return
     numel_sorted_token_ids = sorted_token_ids.numel()
     numel_expert_ids = expert_ids.numel()
     block_expert_tle = triton.next_power_of_2(num_experts)
