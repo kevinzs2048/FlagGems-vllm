@@ -668,10 +668,11 @@ def moe_align_block_size_triton(
             numel,
             num_experts,
             block_size,
-            BLOCK_T=64,
+            # gfx1150: BLOCK_T sized to the input (64 -> 35 us, 16 -> 8 us)
+            BLOCK_T=max(16, triton.next_power_of_2(numel)),
             BLOCK_E=triton.next_power_of_2(num_experts),
             BLOCK_FILL=256,
-            num_warps=4,
+            num_warps=8,
         )
         return
     numel_sorted_token_ids = sorted_token_ids.numel()
