@@ -124,6 +124,9 @@ def _decode_reduce_kernel(
     m_max = tl.max(m, axis=0)
     w = tl.where(smask & (m > float("-inf")), tl.exp(m - m_max), 0.0)
     denom = tl.sum(l * w, axis=0)
+    # L == 0 (e.g. graph-padded slots): no split ran, output 0 like
+    # flash_attn instead of 0/0 = NaN
+    denom = tl.where(denom > 0, denom, 1.0)
     offs_d = tl.arange(0, D)
     po = tl.load(po_ptr + sp[:, None] * stride_po_split + seq * stride_po_s + h * stride_po_h
                  + offs_d[None, :], mask=smask[:, None], other=0.0)

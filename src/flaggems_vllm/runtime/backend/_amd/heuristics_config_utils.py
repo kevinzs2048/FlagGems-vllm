@@ -14,6 +14,8 @@
 
 import functools
 
+import torch
+
 
 @functools.lru_cache(maxsize=1)
 def _head_dim_idx():
@@ -61,9 +63,41 @@ def _mha_prefill():
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _is_rdna():
+    """The tiles above were sized for RDNA's 64 KB LDS and swept on gfx1150;
+    CDNA (gfx9xx, 64 KB LDS but MFMA / wave64) keeps the shared defaults.
+    If the arch cannot be read, keep the RDNA tiles: they are the smaller
+    ones and fit every AMD part."""
+    try:
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    except Exception:
+        return True
+    return not arch.startswith("gfx9")
+
+
+# shared (NVIDIA-file) defaults: BLOCK_M, BLOCK_N, num_warps, num_stages
+_DEFAULT_MHA = {
+    "mha_block_128": (128, 32, 4, 3),
+    "mha_block_64": (64, 64, 4, 3),
+    "mha_block_32": (32, 64, 4, 3),
+    "mha_block_16": (16, 64, 4, 3),
+}
+
+
+def _rdna_only(name, rdna_cfg):
+    out = {}
+    for i, key in enumerate(("BLOCK_M", "BLOCK_N", "num_warps", "num_stages")):
+        default = _DEFAULT_MHA[name][i]
+        out[key] = (
+            lambda args, f=rdna_cfg[key], d=default: f(args) if _is_rdna() else d
+        )
+    return out
+
+
 HEURISTICS_CONFIGS = {
-    "mha_block_128": _mha_prefill(),  # a 128x256 bf16 Q tile alone is 64 KB
-    "mha_block_64": _mha_prefill(),
-    "mha_block_32": _mha(32),
-    "mha_block_16": _mha(16),
+    "mha_block_128": _rdna_only("mha_block_128", _mha_prefill()),  # 128x256 bf16 Q = 64 KB
+    "mha_block_64": _rdna_only("mha_block_64", _mha_prefill()),
+    "mha_block_32": _rdna_only("mha_block_32", _mha(32)),
+    "mha_block_16": _rdna_only("mha_block_16", _mha(16)),
 }

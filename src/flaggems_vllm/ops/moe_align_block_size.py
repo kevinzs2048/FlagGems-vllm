@@ -48,6 +48,24 @@ TLE_CLUSTER_SIZE = 8
 # portable kernel instead of re-running autotune + compile each time
 # (~11 ms per call on gfx1150, i.e. ~0.5 s per decoded token for a 40-layer MoE).
 _TLE_DISABLED = {"cluster": False, "atomic": False}
+# A compile/legalization failure is deterministic and disables that TLE
+# variant at once; any other (possibly transient) launch error only does so
+# after _TLE_MAX_FAILURES of them, so one hiccup does not cost the fast path
+# for every later shape.
+_TLE_FAILURES = {"cluster": 0, "atomic": 0}
+_TLE_MAX_FAILURES = 3
+
+
+def _note_tle_failure(kind: str, ex: Exception) -> None:
+    msg = str(ex).lower()
+    deterministic = (
+        isinstance(ex, NotImplementedError)
+        or "compil" in type(ex).__name__.lower()
+        or any(w in msg for w in ("legaliz", "unsupported", "not supported", "compil"))
+    )
+    _TLE_FAILURES[kind] += 1
+    if deterministic or _TLE_FAILURES[kind] >= _TLE_MAX_FAILURES:
+        _TLE_DISABLED[kind] = True
 TLE_BIG_TOKEN_THRESHOLD_TOKENS = 4096
 _TRITON_ALLOCATOR_INSTALLED = False
 TLE_ATOMIC_WARPS_CONFIGS = [
@@ -439,6 +457,9 @@ def moe_align_block_size_stage1(
     offsets = start_idx + tl.arange(0, tokens_per_thread)
     mask = offsets < numel
     expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=0)
+    # ids outside [0, num_experts) (-1 = padded row, as written by the native
+    # topk_softmax) are not routed anywhere, like the CUDA kernel
+    mask = mask & (expert_id >= 0) & (expert_id < num_experts)
     tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1, mask=mask)
 
 
@@ -516,7 +537,8 @@ def moe_align_block_size_stage4(
 
     offset = tl.arange(0, tokens_per_thread) + start_idx
     mask = offset < numel
-    expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
+    expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=0)
+    mask = mask & (expert_id >= 0) & (expert_id < num_experts)
     token_idx_in_expert = tl.atomic_add(
         tokens_cnts_ptr + off_t + expert_id, 1, mask=mask
     )
@@ -621,6 +643,8 @@ def moe_align_block_size_small_kernel(
     t = tl.arange(0, BLOCK_T)
     tmask = t < numel
     e = tl.load(topk_ids_ptr + t, mask=tmask, other=-1).to(tl.int32)
+    # -1 (padded row) and out-of-range ids are not routed, like the CUDA kernel
+    tmask = tmask & (e >= 0) & (e < num_experts)
     ex = tl.arange(0, BLOCK_E)
     onehot = (e[None, :] == ex[:, None]) & tmask[None, :]  # [BE, BT]
     cnt = tl.sum(onehot.to(tl.int32), axis=1)  # [BE]
@@ -638,7 +662,7 @@ def moe_align_block_size_small_kernel(
     same = (e[:, None] == e[None, :]) & (t[None, :] < t[:, None]) & tmask[None, :]
     rank = tl.sum(same.to(tl.int32), axis=1)
     start_e = tl.sum(tl.where(onehot, start[:, None], 0), axis=0)  # [BT]
-    tl.store(sorted_token_ids_ptr + start_e + rank, t, mask=tmask & (e >= 0))
+    tl.store(sorted_token_ids_ptr + start_e + rank, t, mask=tmask)
     # expert id of every block: number of experts whose padded range ends
     # at or before the block start
     num_blocks = total // block_size
@@ -726,7 +750,7 @@ def moe_align_block_size_triton(
                             "TLE atomic fused launch failed, fallback to triton: %s",
                             ex,
                         )
-                        _TLE_DISABLED["atomic"] = True
+                        _note_tle_failure("atomic", ex)
                         return False
                     num_blocks = max(1, num_blocks // 2)
                     experts_per_prog = ceil_div(num_experts, num_blocks)
@@ -758,7 +782,7 @@ def moe_align_block_size_triton(
                     "TLE cluster fused launch failed, fallback to atomic/triton: %s",
                     ex,
                 )
-                _TLE_DISABLED["cluster"] = True
+                _note_tle_failure("cluster", ex)
 
         if not _TLE_DISABLED["atomic"] and _run_tle_atomic_fused():
             return
