@@ -35,6 +35,8 @@ def topk_gating_softmax_kernel(
     end_expert,
     renormalize: tl.constexpr,
     INDEX_TY: tl.constexpr,
+    padding_ptr,
+    HAS_PADDING: tl.constexpr,
     BLOCK_SIZE_ROWS: tl.constexpr,
     BLOCK_SIZE_EXPERTS: tl.constexpr,
 ):
@@ -55,19 +57,28 @@ def topk_gating_softmax_kernel(
     exp_vals = tl.exp(logits - row_max)
     probs = exp_vals / (tl.sum(exp_vals, axis=1)[:, None] + 1e-8)
 
+    if HAS_PADDING:
+        # native contract: padded rows route to expert -1 (skipped by
+        # moe_align); their weight is 0 as in the grouped-topk router
+        pad = tl.load(padding_ptr + rows, mask=valid_rows, other=0) != 0
     selected_sum = tl.zeros([BLOCK_SIZE_ROWS], dtype=tl.float32)
     for ki in range(k):
         curr_max, curr_arg = tl.max(probs, axis=1, return_indices=True)
+        out_w = curr_max
+        out_i = curr_arg.to(INDEX_TY)
+        if HAS_PADDING:
+            out_w = tl.where(pad, 0.0, out_w)
+            out_i = tl.where(pad, -1, out_i).to(INDEX_TY)
 
-        tl.store(output_ptr + rows * k + ki, curr_max, mask=valid_rows)
-        tl.store(indices_ptr + rows * k + ki, curr_arg.to(INDEX_TY), mask=valid_rows)
+        tl.store(output_ptr + rows * k + ki, out_w, mask=valid_rows)
+        tl.store(indices_ptr + rows * k + ki, out_i, mask=valid_rows)
         tl.store(
             source_rows_ptr + rows * k + ki,
             (ki * num_rows + rows).to(tl.int32),
             mask=valid_rows,
         )
         if renormalize:
-            selected_sum += curr_max
+            selected_sum += out_w  # 0 on padded rows -> 0 / 1e-8 = 0
 
         probs = tl.where(
             cols[None, :] == (curr_arg[:, None] - start_expert), -float("inf"), probs
@@ -87,6 +98,7 @@ def topk_softmax(
     token_expert_indices: torch.Tensor,
     gating_output: torch.Tensor,
     renormalize: bool = False,
+    is_padding: "torch.Tensor | None" = None,
 ) -> None:
     logger.debug("GEMS TOPK SOFTMAX")
     num_tokens, num_experts = gating_output.shape
@@ -117,6 +129,11 @@ def topk_softmax(
     else:
         num_warps = 4
 
+    if is_padding is not None:
+        is_padding = is_padding[:num_tokens]
+        assert is_padding.dtype == torch.bool and is_padding.is_contiguous()
+        is_padding = is_padding.view(torch.uint8)
+
     grid = (triton.cdiv(num_tokens, BLOCK_SIZE_ROWS),)
     topk_gating_softmax_kernel[grid](
         input_ptr=gating_output,
@@ -131,6 +148,8 @@ def topk_softmax(
         end_expert=num_experts,
         renormalize=renormalize,
         INDEX_TY=index_ty,
+        padding_ptr=is_padding,
+        HAS_PADDING=is_padding is not None,
         BLOCK_SIZE_ROWS=BLOCK_SIZE_ROWS,
         BLOCK_SIZE_EXPERTS=BLOCK_SIZE_EXPERTS,
         num_warps=num_warps,
