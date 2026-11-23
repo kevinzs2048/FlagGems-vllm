@@ -34,8 +34,11 @@ def _head_dim(args):
 # RDNA (gfx11xx) has 64 KB LDS per workgroup.  The NVIDIA defaults
 # (BLOCK_N=64, num_stages=3) need ~68 KB for head_dim=256 and fail with
 # OutOfResources, so shrink the K/V tile and pipeline depth for large heads.
+# head_dim=192 with BLOCK_N=64 / 2 stages needs 69632 B (OutOfResources on
+# gfx1151, whose 40 CUs push small decode batches into mha_block_16), so any
+# head_dim > 128 takes the 32-wide K/V tile.
 def _mha_block_n(args):
-    return 32 if _head_dim(args) >= 256 else 64
+    return 32 if _head_dim(args) > 128 else 64
 
 
 def _mha_stages(args):
