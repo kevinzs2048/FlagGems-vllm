@@ -27,7 +27,7 @@ from flaggems_vllm.utils import libentry, libtuner
         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in [1, 2, 3, 4]
     ],
     key=["H", "K", "BT", "IS_VARLEN"],
 )
@@ -112,6 +112,10 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
         (1, 0),
     )
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
+    # The 16x16 diagonal blocks below are re-loaded from global A by other
+    # threads of this program: without a CTA barrier they can read stale data
+    # (intermittently wrong A_inv on gfx1151, up to 0.4 relative output error).
+    tl.debug_barrier()
 
     # ---------- solve_tril (read A, write A_inv) ----------
     o_i = tl.arange(0, 16)

@@ -332,6 +332,35 @@ def get_moe_wna16_block_config(
         return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
 
 
+@functools.lru_cache(maxsize=None)
+def _smem_budget() -> int:
+    """Per-block shared-memory budget for the default-config stage count.
+
+    The defaults were tuned on H20/H100 (~228 KB); RDNA/CDNA have 64 KB of
+    LDS, where 3-stage 128x128x64 tiles do not fit (OutOfResources).
+    """
+    try:
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        smem = getattr(props, "shared_memory_per_block_optin", 0) or getattr(
+            props, "shared_memory_per_block", 0
+        )
+        if smem:
+            return min(int(smem), 200_000)
+    except Exception:
+        pass
+    return 200_000
+
+
+def _fit_stages(num_stages, smem_per_stage, min_stages=2):
+    budget = _smem_budget()
+    while num_stages > min_stages and smem_per_stage * num_stages > budget:
+        num_stages -= 1
+    # 64 KB LDS: let the pipeliner drop to a single stage if two do not fit
+    if smem_per_stage * num_stages > budget and budget < 200_000:
+        num_stages = 1
+    return num_stages
+
+
 def get_default_config(
     M: int,
     E: int,
@@ -438,8 +467,7 @@ def get_default_config(
             num_stages = 4
 
         smem_per_stage = (block_m * block_k + block_k * block_n) * 2
-        while num_stages > 2 and smem_per_stage * num_stages > 200_000:
-            num_stages -= 1
+        num_stages = _fit_stages(num_stages, smem_per_stage)
 
         config = {
             "BLOCK_SIZE_M": block_m,
@@ -490,8 +518,7 @@ def get_default_config(
         num_stages = 3
 
         smem_per_stage = (block_m * block_k + block_k * block_n) * 2
-        while num_stages > 2 and smem_per_stage * num_stages > 200_000:
-            num_stages -= 1
+        num_stages = _fit_stages(num_stages, smem_per_stage)
 
         config = {
             "BLOCK_SIZE_M": block_m,
@@ -732,6 +759,15 @@ def _int8_quantize(
 
     elif per_act_token:
         A_flat = A.reshape(-1, A.size(-1))
+        if A_flat.is_cuda and A_flat.dtype in (torch.float16, torch.bfloat16, torch.float32):
+            # One fused Triton pass (row absmax + round + saturate) instead of
+            # the abs/amax/clamp/div/round/clamp/to chain: the broadcast div
+            # alone took ~97 us per call on gfx1151 at decode size.
+            # Same contract as the dense W8A8 path: scale = absmax / 127.
+            from flaggems_vllm.ops.scaled_int8_quant import scaled_int8_quant
+
+            A_q, scale, _ = scaled_int8_quant(A_flat.contiguous(), None, None, True)
+            return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
         amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
         scale = amax / int8_max
         A_q = (A_flat.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
