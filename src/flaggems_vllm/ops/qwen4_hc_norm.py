@@ -30,8 +30,10 @@ def _hc_combine_norm_kernel(
     NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
     NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
 
-    stream = tl.program_id(0)
-    row = tl.program_id(1)
+    # 1D grid, streams fastest (no 65535 limit on the token dimension)
+    pid = tl.program_id(0)
+    stream = pid % HC
+    row = pid // HC
     offs_hc = tl.arange(0, HC_PAD)
     mask_hc = offs_hc < HC
     tile_ids = tl.arange(0, NUM_TILES_PAD)
@@ -96,7 +98,7 @@ def hc_combine_norm(
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
-    _hc_combine_norm_kernel[(hc_count, N)](
+    _hc_combine_norm_kernel[(hc_count * N,)](
         block_output,
         residual,
         injection_logits,
