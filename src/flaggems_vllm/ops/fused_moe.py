@@ -538,10 +538,17 @@ def _get_config_dtype_str(
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
     ocp_mx_scheme: str | None = None,
+    use_int8_w8a8: bool = False,
 ) -> str | None:
     """Return dtype string for kernel config lookup."""
     if use_fp8_w8a8:
         return "fp8_w8a8"
+    elif use_int8_w8a8:
+        # Without this, int8 W8A8 fell through to the activation dtype
+        # ("bf16") and was treated as a plain-half MoE: from 4096 tokens on it
+        # took the bf16-only gemm fast paths (paired gate/up dot, fused SiLU)
+        # and produced garbage, and the int8_w8a8 tuned tables never matched.
+        return "int8_w8a8"
     elif use_fp8_w8a16:
         return "fp8_w8a16"
     elif use_int8_w8a16:
@@ -1926,6 +1933,7 @@ def fused_experts_impl(
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         ocp_mx_scheme=ocp_mx_scheme,
