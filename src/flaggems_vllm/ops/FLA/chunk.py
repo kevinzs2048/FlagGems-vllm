@@ -1,3 +1,4 @@
+import functools
 # This file contains code copied from the flash-linear-attention project.
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
@@ -30,6 +31,16 @@ def _chunk_size_for_sequence(T: int, is_varlen: bool) -> int:
     if is_varlen:
         return 64
     return min(64, max(16, 1 << (T - 1).bit_length()))
+
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx11(device) -> bool:
+    try:
+        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or ""
+    except Exception:
+        return False
+    return arch.startswith("gfx11")
 
 
 def chunk_gated_delta_rule_fwd(
@@ -133,7 +144,9 @@ def chunk_gated_delta_rule_fwd(
         chunk_size=chunk_size,
         output_dtype=k.dtype,
     )
-    block_v = 128 if v.shape[-1] == 128 else 64
+    # gfx11 (gfx1151): with vLLM's fp32 beta, BV=128 doubles recompute_w_u time
+    # (16K tokens 9.4 -> 5.2 ms per layer with BV=64); same products per tile.
+    block_v = 128 if v.shape[-1] == 128 and not _is_gfx11(v.device) else 64
     pipe_stages = 5 if v.shape[-1] >= 256 else (3 if v.shape[-1] == 128 else 2)
     w, u = recompute_w_u_fwd(
         k=k,
