@@ -42,6 +42,8 @@ def _conv_kernel(
     NULL: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BW: tl.constexpr,
+    TCHUNK: tl.constexpr = 0,
+    STATE_ONLY: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     channel = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
@@ -50,21 +52,62 @@ def _conv_kernel(
     end = tl.load(CU + req + 1) if VARLEN else T
     if start == end:
         return
+    # TCHUNK > 0 (prefill): program_id(2) owns tokens [cstart, cend); its history
+    # is the previous WIDTH-1 inputs (or the cached state for the first chunk),
+    # so long sequences no longer run as D/32 serial programs.
+    cstart = start
+    cend = end
+    if STATE_ONLY:
+        # multi-chunk requests: final state = last WIDTH-1 inputs (written after
+        # the main pass so no chunk reads a state another chunk already replaced)
+        if end - start <= TCHUNK:
+            return
+        slot0 = tl.load(SLOTS + req) if HAS_SLOTS else req
+        ok0 = (slot0 >= 0) & (slot0 != PAD) & (slot0 != NULL)
+        last = end - (WIDTH - 1) + j
+        hist = tl.load(
+            X + req * SX_REQ + channel[:, None] * SX_D + last[None, :] * SX_T,
+            (channel[:, None] < D) & (j[None, :] < WIDTH - 1),
+            other=0,
+        ).to(STATE.dtype.element_ty)
+        tl.store(
+            STATE + slot0 * SS_REQ + channel[:, None] * SS_D + j[None, :] * SS_T,
+            hist,
+            (channel[:, None] < D) & (j[None, :] < WIDTH - 1) & ok0,
+        )
+        return
+    if TCHUNK > 0:
+        cstart = start + tl.program_id(2) * TCHUNK
+        if cstart >= end:
+            return
+        cend = tl.minimum(cstart + TCHUNK, end)
     slot = tl.load(SLOTS + req) if HAS_SLOTS else req
     valid = (slot >= 0) & (slot != PAD) & (slot != NULL)
     use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
     st_base = STATE + slot * SS_REQ + channel[:, None] * SS_D
-    history = tl.load(
-        st_base + j[None, :] * SS_T,
-        (channel[:, None] < D) & (j[None, :] < WIDTH - 1) & valid & use_state,
-        other=0,
-    ).to(tl.float32)
+    if cstart == start:
+        history = tl.load(
+            st_base + j[None, :] * SS_T,
+            (channel[:, None] < D) & (j[None, :] < WIDTH - 1) & valid & use_state,
+            other=0,
+        ).to(tl.float32)
+    else:
+        prev = cstart - (WIDTH - 1) + j
+        history = (
+            tl.load(
+                X + req * SX_REQ + channel[:, None] * SX_D + prev[None, :] * SX_T,
+                (channel[:, None] < D) & (j[None, :] < WIDTH - 1),
+                other=0,
+            )
+            .to(STATE.dtype.element_ty)
+            .to(tl.float32)
+        )
     weight = tl.load(
         W + channel[:, None] * SW_D + j[None, :] * SW_T,
         (channel[:, None] < D) & (j[None, :] < WIDTH),
         other=0,
     ).to(tl.float32)
-    for token in range(start, end):
+    for token in range(cstart, cend):
         value = tl.load(
             X + req * SX_REQ + channel * SX_D + token * SX_T, channel < D, other=0
         )
@@ -86,7 +129,7 @@ def _conv_kernel(
     tl.store(
         st_base + j[None, :] * SS_T,
         history,
-        (channel[:, None] < D) & (j[None, :] < WIDTH - 1) & valid,
+        (channel[:, None] < D) & (j[None, :] < WIDTH - 1) & valid & (cend == end) & (cstart == start),
     )
 
 
@@ -167,8 +210,9 @@ def _launch(
         sx = x.stride()
         so = out.stride()
         tokens = x.shape[2]
+    tchunk = 256 if mode == "prefill" and tokens > 512 else 0
     if requests and dim:
-        _conv_kernel[(requests, triton.cdiv(dim, 32))](
+        _conv_kernel[(requests, triton.cdiv(dim, 32), triton.cdiv(tokens, tchunk) if tchunk else 1)](
             x,
             weight,
             bias,
@@ -194,8 +238,18 @@ def _launch(
             null,
             BLOCK_D=32,
             BW=triton.next_power_of_2(width),
+            TCHUNK=tchunk,
             num_warps=4,
         )
+        if tchunk:
+            _conv_kernel[(requests, triton.cdiv(dim, 32), 1)](
+                x, weight, bias, state, starts, slots, initial, out, dim, tokens, width,
+                state.shape[-1], *sx, *so, *state.stride(), *weight.stride(), varlen,
+                slots is not None, initial is not None, bias is not None,
+                activation is True or activation in ("silu", "swish"), pad, null,
+                BLOCK_D=32, BW=triton.next_power_of_2(width), TCHUNK=tchunk,
+                STATE_ONLY=True, num_warps=4,
+            )
     return out
 
 

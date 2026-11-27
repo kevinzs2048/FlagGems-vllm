@@ -52,7 +52,7 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
     USE_TMA: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_bh, i_t = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -440,7 +440,7 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
     def grid(meta):
         # Varlen kernels derive the sequence from chunk_indices. The batch id
         # from i_bh is unused there, so H programs are sufficient for B > 1 too.
-        return (NT, H if cu_seqlens is not None else B * H)
+        return (H if cu_seqlens is not None else B * H, NT)
 
     chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel[grid](
         g_in=g,

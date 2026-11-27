@@ -82,7 +82,8 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    # heads fastest: concurrent programs share the same time chunk rows
+    i_bh, i_t = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -299,7 +300,7 @@ def recompute_w_u_fwd(
     # IS_VARLEN path, so H programs cover every chunk/head exactly once even
     # when the packed storage has B > 1.
     NH = H if cu_seqlens is not None else B * H
-    recompute_w_u_fwd_kernel[(NT, NH)](
+    recompute_w_u_fwd_kernel[(NH, NT)](
         k=k,
         v=v,
         beta=beta,

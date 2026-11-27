@@ -1861,6 +1861,15 @@ def dispatch_fused_moe_kernel(
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _is_gfx11(device) -> bool:
+    try:
+        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or ""
+    except Exception:
+        return False
+    return arch.startswith("gfx11")
+
+
 def fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2029,8 +2038,17 @@ def fused_experts_impl(
     direct_sum_supported = is_plain_half_config or is_fp8_blockwise
 
     # Check if we can safely fuse the activation with the first GEMM pass
+    # int8 W8A8 on gfx11 (gfx1151): the SiLU-fused GEMM1 variant is slower than
+    # GEMM1 + silu_and_mul at prefill sizes (Qwen4-35B-A3B 8K prefill +4.4%).
+    # VLLM_FL_MOE_FUSED_SILU=1/0 forces it.
+    fused_silu_env = os.environ.get("VLLM_FL_MOE_FUSED_SILU")
+    if fused_silu_env is None:
+        fused_silu_ok = not (use_int8_w8a8 and M >= 512 and _is_gfx11(hidden_states.device))
+    else:
+        fused_silu_ok = fused_silu_env == "1"
     can_use_fused_silu = (
-        activation_enum in (MoEActivation.SILU, MoEActivation.SWIGLUOAI)
+        fused_silu_ok
+        and activation_enum in (MoEActivation.SILU, MoEActivation.SWIGLUOAI)
         and w1_bias is None
         and expert_map is None  # Fused kernel doesn't handle EP -1 experts
     )

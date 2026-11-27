@@ -61,7 +61,7 @@ def chunk_fwd_kernel_o(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_v, i_bh, i_t = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -166,8 +166,8 @@ def chunk_fwd_o(
         # id derived from i_bh is unused; use H programs to avoid duplicate work.
         return (
             triton.cdiv(V, meta["BV"]),
-            NT,
             H if cu_seqlens is not None else B * H,
+            NT,
         )
 
     chunk_fwd_kernel_o[grid](
