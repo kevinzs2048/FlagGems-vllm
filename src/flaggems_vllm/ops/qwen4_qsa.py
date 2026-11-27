@@ -150,6 +150,8 @@ def qsa_union_attention(q, k_cache, v_cache, indices, block_table, row_ranges, r
     KVH = k_cache.shape[2]
     G = H // KVH
     W = indices.shape[1]
+    # one int32 bit per tile row; M = R * G is a tl.arange extent
+    assert 1 <= R <= 32 and (R * G) & (R * G - 1) == 0 and H == G * KVH
     dev = q.device
     ts, tr, tq = [], [], []
     for (a, b), r in zip(row_ranges, range_reqs):
