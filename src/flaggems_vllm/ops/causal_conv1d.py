@@ -62,7 +62,9 @@ def _conv_kernel(
         # the main pass so no chunk reads a state another chunk already replaced)
         if end - start <= TCHUNK:
             return
-        slot0 = tl.load(SLOTS + req) if HAS_SLOTS else req
+        # int64: the state pool is a view into the hybrid KV block pool, so
+        # slot * SS_REQ overflows int32 once block ids get large (long contexts)
+        slot0 = (tl.load(SLOTS + req) if HAS_SLOTS else req).to(tl.int64)
         ok0 = (slot0 >= 0) & (slot0 != PAD) & (slot0 != NULL)
         last = end - (WIDTH - 1) + j
         hist = tl.load(
@@ -81,7 +83,7 @@ def _conv_kernel(
         if cstart >= end:
             return
         cend = tl.minimum(cstart + TCHUNK, end)
-    slot = tl.load(SLOTS + req) if HAS_SLOTS else req
+    slot = (tl.load(SLOTS + req) if HAS_SLOTS else req).to(tl.int64)  # see slot0
     valid = (slot >= 0) & (slot != PAD) & (slot != NULL)
     use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
     st_base = STATE + slot * SS_REQ + channel[:, None] * SS_D
