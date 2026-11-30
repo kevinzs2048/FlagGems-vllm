@@ -7,6 +7,7 @@
 
 
 import logging
+import os
 
 import torch
 import triton
@@ -271,7 +272,11 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         )
     BV = min(triton.next_power_of_2(V), 32)
     num_stages = 1
-    num_warps = 1
+    # AMD (gfx1151, CUDA-graph replay over 30 state slots, K=V=128, HV=32):
+    # 2 warps per (V block, head) program is ~15% faster than 1 (BV 16/32/64
+    # within 2% of each other). FLAGGEMS_GDN_DEC_WARPS overrides (A/B).
+    num_warps = int(os.environ.get("FLAGGEMS_GDN_DEC_WARPS",
+                                   2 if device.vendor_name == "amd" else 1))
 
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
     stride_a_tok = a.stride(0)
