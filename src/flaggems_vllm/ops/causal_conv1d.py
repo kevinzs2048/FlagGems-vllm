@@ -18,6 +18,7 @@ def _conv_kernel(
     SLOTS,
     INITIAL,
     OUT,
+    NUM_SLOTS,
     D: tl.constexpr,
     T: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -65,7 +66,7 @@ def _conv_kernel(
         # int64: the state pool is a view into the hybrid KV block pool, so
         # slot * SS_REQ overflows int32 once block ids get large (long contexts)
         slot0 = (tl.load(SLOTS + req) if HAS_SLOTS else req).to(tl.int64)
-        ok0 = (slot0 >= 0) & (slot0 != PAD) & (slot0 != NULL)
+        ok0 = (slot0 >= 0) & (slot0 < NUM_SLOTS) & (slot0 != PAD) & (slot0 != NULL)
         last = end - (WIDTH - 1) + j
         hist = tl.load(
             X + req * SX_REQ + channel[:, None] * SX_D + last[None, :] * SX_T,
@@ -84,9 +85,11 @@ def _conv_kernel(
             return
         cend = tl.minimum(cstart + TCHUNK, end)
     slot = (tl.load(SLOTS + req) if HAS_SLOTS else req).to(tl.int64)  # see slot0
-    valid = (slot >= 0) & (slot != PAD) & (slot != NULL)
+    # slot < NUM_SLOTS: same contract as vLLM causal_conv1d (num_cache_lines);
+    # the state is never touched for ids outside the pool view
+    valid = (slot >= 0) & (slot < NUM_SLOTS) & (slot != PAD) & (slot != NULL)
+    st_base = STATE + tl.where(valid, slot, 0) * SS_REQ + channel[:, None] * SS_D
     use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
-    st_base = STATE + slot * SS_REQ + channel[:, None] * SS_D
     if cstart == start:
         history = tl.load(
             st_base + j[None, :] * SS_T,
@@ -223,6 +226,7 @@ def _launch(
             slots,
             initial,
             out,
+            state.shape[0],
             dim,
             tokens,
             width,
@@ -245,7 +249,7 @@ def _launch(
         )
         if tchunk:
             _conv_kernel[(requests, triton.cdiv(dim, 32), 1)](
-                x, weight, bias, state, starts, slots, initial, out, dim, tokens, width,
+                x, weight, bias, state, starts, slots, initial, out, state.shape[0], dim, tokens, width,
                 state.shape[-1], *sx, *so, *state.stride(), *weight.stride(), varlen,
                 slots is not None, initial is not None, bias is not None,
                 activation is True or activation in ("silu", "swish"), pad, null,
