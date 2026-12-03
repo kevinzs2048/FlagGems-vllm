@@ -151,6 +151,8 @@ def _get_device_name() -> str:
         return name
     # Fallback mapping for devices whose tuning profiles are equivalent.
     fallback = fallback_mapping.get(name)
+    if os.environ.get("FLAGGEMS_MOE_DEVICE_FALLBACK", "1") == "0":
+        fallback = None
     if fallback and fallback in embedded_configs:
         logger.info("Device %s not in config table, falling back to %s", name, fallback)
         return fallback

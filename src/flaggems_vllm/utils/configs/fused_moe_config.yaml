@@ -17,6 +17,7 @@ _FALLBACK:
   NVIDIA_H800_80GB_HBM3: NVIDIA_H100_80GB_HBM3
   NVIDIA_A800-SXM4-80GB: NVIDIA_A800-SXM4-80GB
   NVIDIA_A100-SXM4-40GB: NVIDIA_A100-SXM4-40GB
+  Radeon_8060S_Graphics: AMD_Radeon_8060S  # ROCm 7.2.x reports "Radeon 8060S Graphics" (gfx1151)
 
 # The format of the data below is as follows:
 #
