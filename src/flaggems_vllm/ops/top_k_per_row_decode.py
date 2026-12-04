@@ -65,6 +65,8 @@ def _vendor_tle_enabled() -> bool:
     `has_triton_tle()` only proves the module imports, not that the backend can
     lower `tle.gpu.alloc`. FLAGGEMS_FORCE_TLE overrides.
     """
+    if os.environ.get("MR100_TLE_QSA_TRIAL") == "1":
+        return True
     override = os.environ.get("FLAGGEMS_FORCE_TLE")
     if override is not None:
         return override.lower() not in {"0", "false", "off", "no"}
@@ -96,7 +98,8 @@ if HAS_TLE:
 
     @triton.jit
     def _exclusive_cumsum(counts):
-        return tle.cumsum(counts, axis=0, reverse=False)
+        total = tl.sum(counts)
+        return total - tl.cumsum(counts, axis=0, reverse=True), total
 
 else:
 
@@ -1239,7 +1242,7 @@ def tle_top_k_per_row_decode(
     batch_offset = row_id % next_n
     seq_len = tl.load(seq_lens_ptr + batch_id)
     row_start = 0
-    row_len = seq_len - next_n + batch_offset + 1
+    row_len = tl.minimum(seq_len - next_n + batch_offset + 1, vocab_size).to(tl.int32)
     row_end = row_len
 
     if (not MULTIPLE_BLOCKS_PER_ROW) & (not MERGE_BLOCKS):

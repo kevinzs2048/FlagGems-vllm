@@ -34,11 +34,28 @@ applies exactly that count (early exit at <= 1, plus tl.where discard on the
 loads) so the two kernels cannot disagree about the workspace layout.
 """
 
+import os
+_observed_shapes=set()
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+
+
+@triton.jit
+def _resolve_indices(I,T,R,O, S:tl.constexpr, TS:tl.constexpr, ROWS:tl.constexpr,
+                     P:tl.constexpr, NP:tl.constexpr, NT:tl.constexpr, TOP:tl.constexpr, B:tl.constexpr):
+    row=tl.program_id(0)
+    col=tl.program_id(1)*B+tl.arange(0,B)
+    n=tl.load(I+row*S+TOP)
+    req=tl.load(R+row)
+    key=tl.load(I+row*S+col,mask=col<tl.minimum(n,TOP),other=-1)
+    page=tl.maximum(key,0)//P
+    valid=(req>=0)&(req<ROWS)&(key>=0)&(page<NT)
+    phys=tl.load(T+tl.minimum(tl.maximum(req,0),ROWS-1)*TS+tl.minimum(page,NT-1),mask=valid,other=-1)
+    out=tl.where(valid&(phys>=0)&(phys<NP),phys*P+key%P,-1)
+    tl.store(O+row*(TOP+1)+col,tl.where(col==TOP,n,out),mask=col<=TOP)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
@@ -82,10 +99,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
     DEFER_V_LOAD: tl.constexpr,
+    DIRECT_PREFILL_KEYS: tl.constexpr,
+    RESOLVED: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    PIPE: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
-    kv_head = tl.program_id(1)
-    split_id = tl.program_id(2)
+    row = tl.program_id(1) if INTERLEAVE else tl.program_id(0)
+    kv_head = tl.program_id(0) if INTERLEAVE else tl.program_id(1)
+    split_id = 0 if DIRECT_PREFILL_KEYS else tl.program_id(2)
 
     # The packed selection buffer carries one TRAILING COUNT COLUMN per row
     # (column TOPK of a TOPK+1-wide buffer): the row's valid-entry count,
@@ -136,41 +157,59 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # here for the exp2-based online softmax.
     score_scale = softmax_scale * 1.4426950408889634
 
-    for tile in range(split_id, tile_end, NUM_SPLITS):
+    for tile in tl.range(split_id, tile_end, NUM_SPLITS, num_stages=PIPE):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
             indices_ptr + row * stride_indices_row + columns,
             mask=columns < TOPK,
             other=-1,
         )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[:, None] * stride_k_block
-            + page_offset[:, None] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        keys = tl.permute(keys, (1, 0))
+        if RESOLVED:
+            valid = logical_token >= 0
+            safe_token = tl.maximum(logical_token, 0)
+            safe_page = (safe_token // PAGE_SIZE).to(tl.int64)
+            page_offset = safe_token % PAGE_SIZE
+        else:
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if DIRECT_PREFILL_KEYS:
+            # Load K in dot-operand order to avoid an explicit tile transpose.
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[:, None] * stride_k_block
+                + page_offset[:, None] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            keys = tl.permute(keys, (1, 0))
         if not DEFER_V_LOAD:
             values = tl.load(
                 v_cache_ptr
@@ -216,6 +255,248 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
+
+    has_values = normalizer > 0
+    # Fold the fp8 V dequant scale (output_scale, 1.0 for bf16) into a per-row
+    # reciprocal normalizer, so the output is a per-row multiply rather than a
+    # HEAD_DIM-wide scale. The split-K LSE below keeps the unscaled normalizer,
+    # so the merge stays correct.
+    inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
+    normalized_output = tl.where(
+        has_values[:, None],
+        accumulator * inv_normalizer[:, None],
+        0.0,
+    )
+    output_mask = head_offsets[:, None] < GROUP_SIZE
+    # Rows with at most one tile (including empty selections) are finalized
+    # directly by split 0 — BF16 rounding, then the gate in FP32 — and the
+    # merge kernel skips them.
+    if NUM_SPLITS == 1 or tile_end <= 1:
+        # Preserve the unfused path's BF16 attention-output rounding before
+        # applying the gate in FP32.
+        normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
+        output_gate = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + (first_head + head_offsets[:, None]) * stride_output_gate_head
+            + dim_offsets[None, :],
+            mask=output_mask,
+            other=0.0,
+        ).to(tl.float32)
+        normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
+        tl.store(
+            output_ptr
+            + row * stride_output_row
+            + (first_head + head_offsets[:, None]) * stride_output_head
+            + dim_offsets[None, :],
+            normalized_output,
+            mask=output_mask,
+        )
+    else:
+        partial_lse = tl.where(
+            has_values,
+            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
+            -float("inf"),
+        )
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_output_ptr
+            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
+            * HEAD_DIM
+            + dim_offsets[None, :],
+            normalized_output,
+            mask=output_mask,
+        )
+        tl.store(
+            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+            partial_lse,
+            mask=head_offsets < GROUP_SIZE,
+        )
+
+
+@triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
+def _qsa_window_prefill_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    indices_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    partial_output_ptr,
+    partial_lse_ptr,
+    split_counts_ptr,
+    output_ptr,
+    softmax_scale,
+    output_scale,
+    output_gate_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_block,
+    stride_k_token,
+    stride_k_head,
+    stride_v_block,
+    stride_v_token,
+    stride_v_head,
+    stride_indices_row,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    num_rows,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_QUERY_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    IS_FP8: tl.constexpr,
+    DEFER_V_LOAD: tl.constexpr,
+    DIRECT_PREFILL_KEYS: tl.constexpr,
+    RESOLVED: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    PIPE: tl.constexpr,
+    WINDOW: tl.constexpr,
+) -> None:
+    row = tl.program_id(1) if INTERLEAVE else tl.program_id(0)
+    kv_head = tl.program_id(0) if INTERLEAVE else tl.program_id(1)
+    split_id = 0 if DIRECT_PREFILL_KEYS else tl.program_id(2)
+
+    # The packed selection buffer carries one TRAILING COUNT COLUMN per row
+    # (column TOPK of a TOPK+1-wide buffer): the row's valid-entry count,
+    # written by the expand kernel. It is never a token index — the tile loop
+    # and the index load below only ever cover columns [0, TOPK).
+    valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
+    tile_end = tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N)
+    # Splits without work exit before touching Q; split 0 always stays so
+    # rows with zero or one tile still get their (zero or gated) final output.
+    if split_id > 0 and split_id >= tile_end:
+        return
+    if NUM_SPLITS > 1 and split_id == 0:
+        # How many splits wrote mergeable partials for this row: 0 when the
+        # row was finalized directly below. The merge kernel loads the full
+        # allocated split range and discards entries at or above this count
+        # with tl.where.
+        tl.store(
+            split_counts_ptr + row,
+            tl.where(tile_end <= 1, 0, tl.minimum(tile_end, NUM_SPLITS)),
+        )
+
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+
+    # The host passes the gate through a no-copy contiguous view normalized to
+    # Q's shape, so its strides are fixed by the shape.
+    stride_output_gate_row = NUM_QUERY_HEADS * HEAD_DIM
+    stride_output_gate_head = HEAD_DIM
+
+    head_offsets = tl.arange(0, BLOCK_M)
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    column_offsets = tl.arange(0, BLOCK_N*WINDOW)
+    first_head = kv_head * GROUP_SIZE
+    query = tl.load(
+        q_ptr
+        + row * stride_q_row
+        + (first_head + head_offsets[:, None]) * stride_q_head
+        + dim_offsets[None, :],
+        mask=head_offsets[:, None] < GROUP_SIZE,
+        other=0.0,
+    )
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    # softmax_scale is the host-side attention scale (1/sqrt(head_dim), with the
+    # fp8 K dequant scale already pre-multiplied in); convert to log2 units once
+    # here for the exp2-based online softmax.
+    score_scale = softmax_scale * 1.4426950408889634
+
+    for tile in tl.range(0, tile_end, WINDOW, num_stages=PIPE):
+        columns = tile * BLOCK_N + column_offsets
+        logical_token = tl.load(
+            indices_ptr + row * stride_indices_row + columns,
+            mask=columns < TOPK,
+            other=-1,
+        )
+        if RESOLVED:
+            valid = logical_token >= 0
+            safe_token = tl.maximum(logical_token, 0)
+            safe_page = (safe_token // PAGE_SIZE).to(tl.int64)
+            page_offset = safe_token % PAGE_SIZE
+        else:
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if DIRECT_PREFILL_KEYS:
+            # Load K in dot-operand order to avoid an explicit tile transpose.
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[:, None] * stride_k_block
+                + page_offset[:, None] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            keys = tl.permute(keys, (1, 0))
+        if not DEFER_V_LOAD:
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+        wide_scores = tl.dot(query, keys) * score_scale
+        for part in tl.static_range(WINDOW):
+            if tile + part < tile_end:
+                sub = part*BLOCK_N+tl.arange(0,BLOCK_N)
+                subvalid = tl.gather(valid, sub, 0)
+                scores = tl.gather(wide_scores, tl.broadcast_to(sub[None,:], (BLOCK_M,BLOCK_N)), 1)
+                scores = tl.where(subvalid[None,:],scores,-1.0e20)
+                next_max = tl.maximum(max_value,tl.max(scores,axis=1))
+                alpha = tl.math.exp2(max_value-next_max)
+                probabilities = tl.where(subvalid[None,:],tl.math.exp2(scores-next_max[:,None]),0.0)
+                if DEFER_V_LOAD:
+                    subpage=tl.gather(safe_page,sub,0)
+                    suboff=tl.gather(page_offset,sub,0)
+                    v=tl.load(v_cache_ptr+subpage[:,None]*stride_v_block+suboff[:,None]*stride_v_token+
+                              kv_head*stride_v_head+dim_offsets[None,:],mask=subvalid[:,None],other=0.0)
+                else:
+                    v=tl.gather(values,tl.broadcast_to(sub[:,None],(BLOCK_N,HEAD_DIM)),0)
+                accumulator=tl.dot(probabilities.to(v.dtype),v,acc=accumulator*alpha[:,None])
+                normalizer=normalizer*alpha+tl.sum(probabilities,axis=1)
+                max_value=next_max
 
     has_values = normalizer > 0
     # Fold the fp8 V dequant scale (output_scale, 1.0 for bf16) into a per-row
@@ -535,6 +816,19 @@ def qsa_sparse_paged_attention(
         num_rows, num_splits, group_size, is_fp8
     )
 
+    direct_keys = (
+        bool((_QSA_HEURISTICS or {}).get("DIRECT_PREFILL_KEYS", False))
+        and use_prefill_config
+        and not is_fp8
+        and num_splits == 1
+        and 1024 < num_rows <= 8192
+        and group_size == 8
+        and q_shape[2] == 256
+        and selection_width == 2051
+    )
+    if direct_keys:
+        block_m = max(block_m, 16)
+
     q_stride = q.stride()
     k_stride = k_cache.stride()
     v_stride = v_cache.stride()
@@ -559,7 +853,27 @@ def qsa_sparse_paged_attention(
         )
         split_counts = torch.empty(num_rows, dtype=torch.int32, device=device)
 
-    _qsa_sparse_paged_gqa_splitk_kernel[(num_rows, k_shape[2], num_splits)](
+    options = os.environ.get("MR8_QSA_CFG","") if direct_keys else ""
+    resolved, interleave, pipe, defer = False, False, 0, False
+    if options:
+        nw,pre,swap,pipe,deferred,stages = map(int,options.split(","))
+        resolved, interleave, defer = bool(pre), bool(swap), bool(deferred)
+        num_warps, num_stages = nw, stages
+    if resolved:
+        keys = torch.empty((num_rows,selection_width+1),device=device,dtype=torch.int32)
+        _resolve_indices[(num_rows,triton.cdiv(selection_width+1,256))](
+            logical_indices,block_table,token_to_req,keys,logical_indices.stride(0),
+            block_table.stride(0),block_table.shape[0],k_shape[1],k_shape[0],
+            block_table.shape[1],selection_width,256,num_warps=4)
+        logical_indices = keys
+    grid = (k_shape[2],num_rows,num_splits) if interleave else (num_rows,k_shape[2],num_splits)
+    window=int(os.environ.get("MR8_WINDOW","1")) if direct_keys else 1
+    if options and (num_rows,options,window) not in _observed_shapes:
+        _observed_shapes.add((num_rows,options,window))
+        print("MR8_QSA_ACTIVE",num_rows,options,window,flush=True)
+    selected_kernel = _qsa_window_prefill_kernel if window>1 else _qsa_sparse_paged_gqa_splitk_kernel
+    extra={"WINDOW":window} if window>1 else {}
+    selected_kernel[grid](
         q,
         k_cache,
         v_cache,
@@ -598,7 +912,10 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
-        DEFER_V_LOAD=num_splits > 1 or num_rows >= 4096,
+        DEFER_V_LOAD=defer or ((num_splits > 1 or num_rows >= 4096) and not direct_keys),
+        DIRECT_PREFILL_KEYS=direct_keys,
+        RESOLVED=resolved, INTERLEAVE=interleave, PIPE=pipe,
+        **extra,
         num_warps=num_warps,
         num_stages=num_stages,
     )

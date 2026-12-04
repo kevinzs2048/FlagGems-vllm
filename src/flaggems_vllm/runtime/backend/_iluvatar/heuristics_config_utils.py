@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import torch
 import triton
 
@@ -232,7 +234,27 @@ def vdot_heur_block_size(args):
         return 1024
 
 
+_QWEN4_PRESERVE_ORDER = os.environ.get("FLAGGEMS_VLLM_ILUVATAR_QSA_PRESERVE_ORDER") == "1"
+
+
+def qwen4_sparse_attention_launch(args):
+    if (
+        _QWEN4_PRESERVE_ORDER
+        and 1024 < args["num_rows"] <= 8192
+        and args["num_splits"] == 1
+        and args["group_size"] == 8
+        and not args["is_fp8"]
+    ):
+        return 32, 8, 2
+    return 64, 4, 1
+
+
 HEURISTICS_CONFIGS = {
+    "qsa_sparse_paged_attention": {
+        "LAUNCH_CONFIG": qwen4_sparse_attention_launch,
+        "DIRECT_PREFILL_KEYS": _QWEN4_PRESERVE_ORDER
+        and os.environ.get("FLAGGEMS_VLLM_ILUVATAR_QSA_DIRECT_KEYS") == "1",
+    },
     "argmax": {
         "BLOCK_M": argmax_heur_block_m,
         "BLOCK_N": argmax_heur_block_n,
